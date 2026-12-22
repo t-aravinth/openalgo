@@ -5,6 +5,8 @@
 # package index still advertised them. Debian 12 "bookworm" is not the fix --
 # its regular security support ended 2026-07-11 and it is already LTS-only.
 # Trixie has security support to 2028-08-09 (LTS to 2030-06-30).
+FROM node:22-trixie-slim AS node-runtime
+
 FROM python:3.12-trixie AS python-builder
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl build-essential && \
@@ -20,7 +22,7 @@ RUN pip install --no-cache-dir uv && \
     rm -rf /root/.cache
 
 # ------------------------------ Frontend Builder Stage --------------------- #
-FROM node:22-trixie-slim AS frontend-builder
+FROM node-runtime AS frontend-builder
 WORKDIR /app
 # @openuidev/lang-core sends install telemetry from its postinstall script unless this is set.
 ENV OPENUI_TELEMETRY_DISABLED=1
@@ -28,6 +30,57 @@ COPY frontend/package*.json ./frontend/
 RUN cd frontend && npm ci
 COPY frontend/ ./frontend/
 RUN cd frontend && npm run build
+
+# ------------------------------ Development Stage -------------------------- #
+FROM python:3.12-trixie AS devcontainer
+COPY --from=node-runtime /usr/local /usr/local
+ARG USERNAME=vscode
+ENV DEBIAN_FRONTEND=noninteractive \
+    TZ=Asia/Kolkata \
+    OPENUI_TELEMETRY_DISABLED=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    OPENBLAS_NUM_THREADS=2 \
+    OMP_NUM_THREADS=2 \
+    MKL_NUM_THREADS=2 \
+    NUMEXPR_NUM_THREADS=2 \
+    NUMBA_NUM_THREADS=2 \
+    BROWSER_PATH=/usr/bin/chromium \
+    CHROME_BIN=/usr/bin/chromium
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash \
+    build-essential \
+    ca-certificates \
+    chromium \
+    curl \
+    fonts-liberation \
+    git \
+    gosu \
+    libgfortran5 \
+    libgomp1 \
+    libopenblas0 \
+    tzdata \
+    && ln -snf /usr/share/zoneinfo/Asia/Kolkata /etc/localtime \
+    && printf '%s\n' Asia/Kolkata > /etc/timezone \
+    && groupadd --gid 1000 "${USERNAME}" \
+    && useradd --create-home --uid 1000 --gid 1000 --shell /bin/bash "${USERNAME}" \
+    && mkdir -p /workspace /host \
+    && touch /host/passwd /host/group \
+    && chown "${USERNAME}:${USERNAME}" /workspace \
+    && python -m pip install --no-cache-dir uv \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+ENV CONTAINER_USER=${USERNAME} \
+    PATH="/home/${USERNAME}/.local/bin:/workspace/.venv/bin:${PATH}" \
+    TMPDIR=/tmp \
+    NUMBA_CACHE_DIR=/tmp/numba_cache \
+    LLVMLITE_TMPDIR=/tmp \
+    MPLCONFIGDIR=/tmp/matplotlib
+WORKDIR /workspace
+COPY .devcontainer/entrypoint.sh /usr/local/bin/devcontainer-entrypoint
+RUN chmod 0755 /usr/local/bin/devcontainer-entrypoint
+ENTRYPOINT ["devcontainer-entrypoint"]
+CMD ["sleep", "infinity"]
 
 # --------------------------------------------------------------------------- #
 # ------------------------------ Production Stage --------------------------- #

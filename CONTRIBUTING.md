@@ -103,7 +103,11 @@ OpenAlgo uses a **Python Flask** backend with a **React 19** single-page applica
 
 ### Prerequisites
 
-Before you begin, make sure you have the following installed:
+For the Dev Container, install VS Code, its Dev Containers extension, and a
+Docker-compatible container runtime. The container supplies the remaining
+development tools.
+
+For manual setup, install:
 
 - **Python 3.12+** - [Download Python](https://www.python.org/downloads/)
 - **Node.js (frontend contributors only)** - [Download Node.js](https://nodejs.org/). The `engines` field in `frontend/package.json` is the source of truth: `^22.23.4 || ^24.22.1 || >=26.12.1`. Use a version in one of those supported ranges. Skip this if you are working on the backend or documentation.
@@ -116,6 +120,24 @@ Before you begin, make sure you have the following installed:
 - **Basic Knowledge** of Flask and React
 
 ### Install Dependencies
+
+#### VS Code Dev Container
+
+Open the repository in VS Code with the Dev Containers extension and choose
+**Reopen in Container**. The container provides the supported Python and Node.js
+runtimes and system libraries, maps the development user and primary group
+names and IDs to the Linux workspace owner, then installs the locked Python
+and frontend dependencies.
+No host Python, Node.js, or `uv` installation is needed.
+
+After the container is ready, run the backend with `uv run app.py`. For frontend
+work, start the Vite server in another terminal with
+`cd frontend && npm run dev -- --host 0.0.0.0`. The backend, frontend, and
+WebSocket ports are forwarded automatically. The first backend start creates
+the local `.env` with fresh development secrets; broker credentials are only
+needed for broker-connected features.
+
+#### Manual Setup
 
 ```bash
 # Clone the repository

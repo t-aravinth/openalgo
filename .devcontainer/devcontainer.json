@@ -1,0 +1,68 @@
+{
+  "name": "OpenAlgo Development",
+  "build": {
+    "dockerfile": "../Dockerfile",
+    "context": "..",
+    "target": "devcontainer",
+    "args": {
+      "USERNAME": "${localEnv:USER}"
+    }
+  },
+  "updateRemoteUserUID": false,
+  "mounts": [
+    "source=/etc/passwd,target=/host/passwd,type=bind,readonly",
+    "source=/etc/group,target=/host/group,type=bind,readonly"
+  ],
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspace,type=bind",
+  "workspaceFolder": "/workspace",
+  "remoteUser": "${localEnv:USER}",
+  "overrideCommand": false,
+  "shutdownAction": "stopContainer",
+  "forwardPorts": [5000, 5173, 8765],
+  "portsAttributes": {
+    "5000": {
+      "label": "OpenAlgo backend"
+    },
+    "5173": {
+      "label": "Vite frontend"
+    },
+    "8765": {
+      "label": "OpenAlgo WebSocket"
+    }
+  },
+  "postCreateCommand": "uv sync && cd frontend && npm ci",
+  "containerEnv": {
+    "TZ": "Asia/Kolkata",
+    "OPENUI_TELEMETRY_DISABLED": "1"
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-python.python",
+        "ms-python.vscode-pylance",
+        "charliermarsh.ruff",
+        "biomejs.biome",
+        "bradlc.vscode-tailwindcss",
+        "GitHub.copilot",
+        "GitHub.copilot-chat"
+      ],
+      "settings": {
+        "python.defaultInterpreterPath": "${workspaceFolder}/.venv/bin/python",
+        "python.terminal.activateEnvironment": false,
+        "editor.formatOnSave": true,
+        "[python]": {
+          "editor.defaultFormatter": "charliermarsh.ruff"
+        },
+        "[javascript]": {
+          "editor.defaultFormatter": "biomejs.biome"
+        },
+        "[typescript]": {
+          "editor.defaultFormatter": "biomejs.biome"
+        },
+        "[typescriptreact]": {
+          "editor.defaultFormatter": "biomejs.biome"
+        }
+      }
+    }
+  }
+}
