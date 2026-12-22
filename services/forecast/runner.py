@@ -10,27 +10,45 @@ Key improvements implemented:
 
 This runner is the single entry point for the forecasting service.
 """
-import math
-import hashlib
-from typing import Any, Dict, List, Optional, Tuple
+
+from dataclasses import dataclass
+from typing import Any
+
 import numpy as np
 import pandas as pd
-from sklearn.preprocessing import MinMaxScaler
-from sklearn.metrics import mean_squared_error
 
-from .registry import ForecastModelRegistry
-from .lstm import LSTMForecastModel
+from utils.logging import get_logger
+
 from .bilstm import BiLSTMForecastModel
-from .gru import GRUForecastModel
 from .cnn_lstm import CNNLSTMForecastModel
+from .gru import GRUForecastModel
+from .lstm import LSTMForecastModel
+from .registry import CacheKey, ForecastModelRegistry
+
+logger = get_logger(__name__)
 
 
-# Model class mapping
+@dataclass(frozen=True)
+class ForecastRequest:
+    """The bars and the instrument a forecast is for.
+
+    The three entry points take the same three values. One object keeps each
+    of them inside the argument limit and stops a caller passing the bars of
+    one symbol with the name of another.
+    """
+
+    df: pd.DataFrame
+    symbol: str
+    exchange: str
+
+
+# Model class mapping. These keys are MODEL_NAMES in models.py; a spelling
+# resolved there is a key here, so the two stay in the same order.
 MODEL_MAP = {
-    'LSTM': LSTMForecastModel,
-    'BiLSTM': BiLSTMForecastModel,
-    'GRU': GRUForecastModel,
-    'CNN-LSTM': CNNLSTMForecastModel,
+    "LSTM": LSTMForecastModel,
+    "BiLSTM": BiLSTMForecastModel,
+    "GRU": GRUForecastModel,
+    "CNN-LSTM": CNNLSTMForecastModel,
 }
 
 
@@ -40,9 +58,9 @@ def _detect_regime(df: pd.DataFrame, window: int = 20) -> str:
     Returns one of: 'trend', 'mean_revert', 'sideways'
     """
     if len(df) < window + 5:
-        return 'trend'
+        return "trend"
 
-    closes = df['close'].tail(window * 2).astype(float)
+    closes = df["close"].tail(window * 2).astype(float)
     returns = closes.pct_change().dropna()
 
     # Simple trend strength
@@ -58,25 +76,27 @@ def _detect_regime(df: pd.DataFrame, window: int = 20) -> str:
         autocorr = 0
 
     if trend_strength > 0.03 and autocorr > 0.1:
-        return 'trend'
+        return "trend"
     elif autocorr < -0.1 and vol > 0.01:
-        return 'mean_revert'
+        return "mean_revert"
     else:
-        return 'sideways'
+        return "sideways"
 
 
 def _recommended_model(regime: str) -> str:
     """Map regime to preferred model architecture."""
-    if regime == 'trend':
-        return 'LSTM'          # Good at capturing trends
-    elif regime == 'mean_revert':
-        return 'GRU'           # Simpler, faster for mean-reversion
-    elif regime == 'sideways':
-        return 'CNN-LSTM'      # Better at detecting complex local patterns
-    return 'BiLSTM'
+    if regime == "trend":
+        return "LSTM"  # Good at capturing trends
+    elif regime == "mean_revert":
+        return "GRU"  # Simpler, faster for mean-reversion
+    elif regime == "sideways":
+        return "CNN-LSTM"  # Better at detecting complex local patterns
+    return "BiLSTM"
 
 
-def _walk_forward_split(data: np.ndarray, time_step: int, n_splits: int = 3) -> List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+def _walk_forward_split(
+    data: np.ndarray, time_step: int, n_splits: int = 3
+) -> list[tuple[np.ndarray, np.ndarray]]:
     """
     Generate walk-forward train/test splits.
     Prevents future leakage by always training on past data only.
@@ -111,20 +131,19 @@ def _walk_forward_split(data: np.ndarray, time_step: int, n_splits: int = 3) -> 
     return splits
 
 
-def _create_dataset(dataset: np.ndarray, time_step: int = 1):
-    """Create sequences for supervised learning."""
-    dataX, dataY = [], []
-    for i in range(len(dataset) - time_step - 1):
-        dataX.append(dataset[i:(i + time_step), :])
-        dataY.append(dataset[i + time_step, :])
-    return np.array(dataX), np.array(dataY)
+def _create_dataset(dataset: np.ndarray, time_step: int = 1) -> tuple[np.ndarray, np.ndarray]:
+    """Create sequences for supervised learning.
+
+    One window per row that still has a target after it, so the newest target
+    is included. The models use the same windows.
+    """
+    from .windows import supervised_windows
+
+    return supervised_windows(dataset, time_step)
 
 
 def _train_or_finetune(
-    model: Any,
-    X_train: np.ndarray,
-    y_train: np.ndarray,
-    warm_start: bool = True
+    model: Any, X_train: np.ndarray, y_train: np.ndarray, warm_start: bool = True
 ) -> None:
     """
     Train from scratch or fine-tune an existing model.
@@ -132,22 +151,18 @@ def _train_or_finetune(
     """
     from tensorflow.keras.callbacks import EarlyStopping
 
-    early_stop = EarlyStopping(
-        monitor='val_loss',
-        patience=5,
-        restore_best_weights=True,
-        verbose=0
-    )
+    early_stop = EarlyStopping(monitor="val_loss", patience=5, restore_best_weights=True, verbose=0)
 
-    if warm_start and hasattr(model, 'model') and model.model is not None:
+    if warm_start and hasattr(model, "model") and model.model is not None:
         # Fine-tune with lower learning rate and fewer epochs
         model.model.fit(
-            X_train, y_train,
-            epochs=20,           # Much fewer epochs for fine-tuning
+            X_train,
+            y_train,
+            epochs=20,  # Much fewer epochs for fine-tuning
             batch_size=64,
             validation_split=0.1,
             verbose=0,
-            callbacks=[early_stop]
+            callbacks=[early_stop],
         )
     else:
         # Full training
@@ -155,15 +170,13 @@ def _train_or_finetune(
 
 
 def run_forecast(
-    df: pd.DataFrame,
-    symbol: str,
-    exchange: str,
-    model_name: Optional[str] = None,
+    request: ForecastRequest,
+    model_name: str | None = None,
     time_step: int = 10,
     units: int = 64,
     use_cache: bool = True,
-    force_retrain: bool = False
-) -> Dict[str, Any]:
+    force_retrain: bool = False,
+) -> dict[str, Any]:
     """
     Run a single forecasting model with caching and warm-start.
 
@@ -172,12 +185,8 @@ def run_forecast(
 
     Parameters
     ----------
-    df : pd.DataFrame
-        OHLCV data with at least ['close', 'high', 'low'] columns.
-    symbol : str
-        Trading symbol (e.g., 'RELIANCE').
-    exchange : str
-        Exchange ('NSE' or 'BSE').
+    request : ForecastRequest
+        Bars, symbol and exchange. The bars come from the broker.
     model_name : str, optional
         One of 'LSTM', 'BiLSTM', 'GRU', 'CNN-LSTM'.
         If None, automatically selects based on detected regime.
@@ -194,6 +203,7 @@ def run_forecast(
     -------
     dict with keys: model, rmse, status, message, regime, cached
     """
+    df = request.df
     if model_name is None:
         regime = _detect_regime(df)
         model_name = _recommended_model(regime)
@@ -201,30 +211,29 @@ def run_forecast(
         regime = _detect_regime(df)
 
     if model_name not in MODEL_MAP:
-        return {'status': 'error', 'message': f'Unknown model: {model_name}'}
+        return {"status": "error", "message": f"Unknown model: {model_name}"}
 
     registry = ForecastModelRegistry()
+    cache_key = CacheKey(request.symbol, request.exchange, model_name, time_step, units)
 
     # Try cache first (unless force_retrain)
     cached = False
     if use_cache and not force_retrain:
-        cached_result = registry.get_cached_model(
-            symbol, exchange, model_name, time_step, units, df
-        )
+        cached_result = registry.get_cached_model(cache_key, df)
         if cached_result is not None:
             model, scaler, metadata = cached_result
             cached = True
             # For cached models we still need to compute a quick validation RMSE
             # on the most recent data to give the user a sense of current accuracy.
             # For simplicity we return the stored metadata if present.
-            rmse = metadata.get('rmse', 0.0)
+            rmse = metadata.get("rmse", 0.0)
             return {
-                'model': model_name,
-                'rmse': rmse,
-                'status': 'ok',
-                'regime': regime,
-                'cached': True,
-                'message': 'Loaded from cache (warm model)'
+                "model": model_name,
+                "rmse": rmse,
+                "status": "ok",
+                "regime": regime,
+                "cached": True,
+                "message": "Loaded from cache (warm model)",
             }
 
     # Need to train or fine-tune
@@ -232,22 +241,26 @@ def run_forecast(
         model_cls = MODEL_MAP[model_name]
         model = model_cls(time_step=time_step, units=units)
 
-        # Prepare data (same logic as base models)
+        # Prepare data (same logic as base models). The split is on the raw
+        # rows; each fold fits the scaler on its training rows only.
         _, df_model = model._prepare_data(df)
         model.n_features = df_model.shape[1]
         model.df_features = df
-
-        df_scaled = model.scaler.fit_transform(df_model)
+        values = df_model.to_numpy(dtype=float)
 
         # Walk-forward validation
-        splits = _walk_forward_split(df_scaled, time_step, n_splits=3)
+        splits = _walk_forward_split(values, time_step, n_splits=3)
         if not splits:
             # Fallback to simple split
-            split = int(len(df_scaled) * 0.8)
-            splits = [(df_scaled[:split], df_scaled[split:])]
+            split = int(len(values) * 0.8)
+            splits = [(values[:split], values[split:])]
 
         rmses = []
-        for train_data, test_data in splits:
+        for train_raw, test_raw in splits:
+            # Fit on this fold's past only. A later fold refits, so a holdout
+            # high from an earlier fold cannot set the scale of the next one.
+            train_data = model.scaler.fit_transform(train_raw)
+            test_data = model.scaler.transform(test_raw)
             X_train, y_train = _create_dataset(train_data, time_step)
             X_test, y_test = _create_dataset(test_data, time_step)
 
@@ -274,45 +287,49 @@ def run_forecast(
         # Save to cache
         if use_cache:
             registry.save_model(
-                symbol, exchange, model_name, time_step, units,
-                model, model.scaler,
-                metadata={'rmse': final_rmse, 'regime': regime},
-                df=df
+                cache_key,
+                model,
+                model.scaler,
+                df,
+                metadata={"rmse": final_rmse, "regime": regime},
             )
 
         return {
-            'model': model_name,
-            'rmse': final_rmse,
-            'status': 'ok',
-            'regime': regime,
-            'cached': False,
-            'message': 'Trained (or fine-tuned) successfully'
+            "model": model_name,
+            "rmse": final_rmse,
+            "status": "ok",
+            "regime": regime,
+            "cached": False,
+            "message": "Trained (or fine-tuned) successfully",
         }
 
-    except Exception as e:
-        return {'status': 'error', 'message': str(e), 'model': model_name}
+    except (OSError, ValueError, RuntimeError):
+        logger.exception("Forecast training failed for %s", model_name)
+        return {
+            "status": "error",
+            "message": "The forecast could not be trained. Try again with a longer history.",
+            "model": model_name,
+        }
 
 
 def run_all_models(
-    df: pd.DataFrame,
-    symbol: str,
-    exchange: str,
+    request: ForecastRequest,
     time_step: int = 10,
     units: int = 64,
-    use_cache: bool = True
-) -> List[Dict[str, Any]]:
+    use_cache: bool = True,
+) -> list[dict[str, Any]]:
     """
     Run all four models and return comparison.
     Automatically selects the best model based on walk-forward RMSE.
     """
     results = []
-    for name in ['LSTM', 'BiLSTM', 'GRU', 'CNN-LSTM']:
+    for name in ["LSTM", "BiLSTM", "GRU", "CNN-LSTM"]:
         res = run_forecast(
-            df, symbol, exchange,
+            request,
             model_name=name,
             time_step=time_step,
             units=units,
-            use_cache=use_cache
+            use_cache=use_cache,
         )
         results.append(res)
 
@@ -320,21 +337,18 @@ def run_all_models(
 
 
 def get_best_model(
-    df: pd.DataFrame,
-    symbol: str,
-    exchange: str,
+    request: ForecastRequest,
     time_step: int = 10,
-    units: int = 64
-) -> Dict[str, Any]:
+    units: int = 64,
+) -> dict[str, Any]:
     """
     Run all models and return the single best one (lowest RMSE).
     This is the recommended entry point for most research use-cases.
     """
-    results = run_all_models(df, symbol, exchange, time_step, units)
-    valid = [r for r in results if r.get('status') == 'ok']
+    results = run_all_models(request, time_step, units)
+    valid = [r for r in results if r.get("status") == "ok"]
     if not valid:
-        return {'status': 'error', 'message': 'All models failed'}
+        return {"status": "error", "message": "All models failed"}
 
-    best = min(valid, key=lambda x: x.get('rmse', float('inf')))
+    best = min(valid, key=lambda x: x.get("rmse", float("inf")))
     return best
-

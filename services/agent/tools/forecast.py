@@ -9,21 +9,16 @@ This toolkit is intentionally read-only and never participates in
 order flows. It is offered on chat surfaces so the model can answer
 research questions about any instrument (NSE or BSE).
 """
-from __future__ import annotations
 
-from typing import Any
+from __future__ import annotations
 
 import pandas as pd
 from agno.exceptions import RetryAgentRun
 
-from services.agent.prompts import wrap_tool_result
+from services.agent.tools import ToolContext
 from services.agent.tools.base import OpenAlgoToolkit
+from services.forecast.models import MODEL_NAMES, canonical_model_name
 from services.history_service import get_history
-from services.forecast.runner import (
-    run_forecast,
-    run_all_models,
-    get_best_model,
-)
 from utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -42,7 +37,7 @@ class ForecastToolkit(OpenAlgoToolkit):
     forecast always reflects the authenticated user's connected broker.
     """
 
-    def __init__(self, context):
+    def __init__(self, context: ToolContext) -> None:
         super().__init__(
             context,
             name="forecast",
@@ -69,29 +64,21 @@ class ForecastToolkit(OpenAlgoToolkit):
         the current user is authenticated with.
         """
         # Normalise interval to OpenAlgo form (D, 1m, 5m, ...)
-        interval = interval.upper().replace("1D", "D").replace("DAY", "D")
+        interval = interval.strip()
+        if interval.casefold() in {"d", "1d", "day"}:
+            interval = "D"
 
         # Use the same lookback logic as indicators/market tools
         start = (pd.Timestamp.now() - pd.Timedelta(days=lookback_days)).strftime("%Y-%m-%d")
         end = pd.Timestamp.now().strftime("%Y-%m-%d")
 
-        try:
-            candles = get_history(
-                symbol=symbol,
-                exchange=exchange,
-                interval=interval,
-                start_date=start,
-                end_date=end,
-            )
-        except Exception as exc:
-            logger.warning("Forecast history fetch failed for %s:%s: %s", symbol, exchange, exc)
-            raise RetryAgentRun(f"Unable to fetch broker history for {symbol} ({exchange})") from exc
-
-        if not candles or "data" not in candles or not candles["data"]:
+        response = self.service_call(get_history, symbol, exchange, interval, start, end)
+        candles = response.get("data")
+        if not isinstance(candles, list) or not candles:
             raise RetryAgentRun(f"No historical data returned by broker for {symbol} ({exchange})")
 
-        df = pd.DataFrame(candles["data"])
-        if df.empty or "close" not in df.columns:
+        df = pd.DataFrame(candles)
+        if df.empty or not {"close", "high", "low"}.issubset(df.columns):
             raise RetryAgentRun(f"Insufficient OHLC data for {symbol} ({exchange})")
 
         # Ensure numeric types (broker responses are often strings)
@@ -102,6 +89,8 @@ class ForecastToolkit(OpenAlgoToolkit):
                     errors="coerce",
                 )
         df = df.dropna(subset=["close", "high", "low"])
+        if df.empty:
+            raise RetryAgentRun(f"Insufficient OHLC data for {symbol} ({exchange})")
         return df
 
     # ------------------------------------------------------------------
@@ -136,29 +125,42 @@ class ForecastToolkit(OpenAlgoToolkit):
         try:
             df = self._fetch_history(symbol, exchange, interval, lookback_days)
 
-            if model.lower() == "auto":
-                result = get_best_model(df, symbol=symbol, exchange=exchange)
-            else:
-                result = run_forecast(
-                    df,
-                    symbol=symbol,
-                    exchange=exchange,
-                    model_name=model.upper(),
-                )
+            from services.forecast.runner import ForecastRequest, get_best_model, run_forecast
 
-            result.update({
-                "symbol": symbol,
-                "exchange": exchange,
-                "interval": interval,
-                "data_source": "broker",
-            })
+            request = ForecastRequest(df, symbol, exchange)
+            if isinstance(model, str) and model.strip().casefold() == "auto":
+                result = get_best_model(request)
+            else:
+                model_name = canonical_model_name(model)
+                if model_name is None:
+                    known = ", ".join((*MODEL_NAMES, "auto"))
+                    raise RetryAgentRun(f"Unknown forecast model {model!r}. Use one of: {known}.")
+                result = run_forecast(request, model_name=model_name)
+
+            result.update(
+                {
+                    "symbol": symbol,
+                    "exchange": exchange,
+                    "interval": interval,
+                    "data_source": "broker",
+                }
+            )
             return self.to_json(result)
 
         except RetryAgentRun:
             raise
-        except Exception as exc:
+        except Exception:
             logger.exception("forecast_symbol failed")
-            return wrap_tool_result({"error": str(exc)})
+            return self.wrap_result(
+                "forecast_symbol",
+                {
+                    "ok": False,
+                    "error": (
+                        "The forecast could not be completed. Try again later; "
+                        "if it continues, contact your administrator."
+                    ),
+                },
+            )
 
     def forecast_compare(
         self,
@@ -184,17 +186,28 @@ class ForecastToolkit(OpenAlgoToolkit):
             JSON array with one entry per model containing RMSE and status.
         """
         try:
+            from services.forecast.runner import ForecastRequest, run_all_models
+
             df = self._fetch_history(symbol, exchange, interval, lookback_days)
-            results = run_all_models(df, symbol=symbol, exchange=exchange)
+            results = run_all_models(ForecastRequest(df, symbol, exchange))
             for r in results:
                 r.update({"symbol": symbol, "exchange": exchange})
             return self.to_json({"symbol": symbol, "exchange": exchange, "results": results})
 
         except RetryAgentRun:
             raise
-        except Exception as exc:
+        except Exception:
             logger.exception("forecast_compare failed")
-            return wrap_tool_result({"error": str(exc)})
+            return self.wrap_result(
+                "forecast_compare",
+                {
+                    "ok": False,
+                    "error": (
+                        "The forecast comparison could not be completed. Try again later; "
+                        "if it continues, contact your administrator."
+                    ),
+                },
+            )
 
     def forecast_best(
         self,
@@ -219,18 +232,31 @@ class ForecastToolkit(OpenAlgoToolkit):
             JSON describing the winning model, its RMSE, and regime.
         """
         try:
+            from services.forecast.runner import ForecastRequest, get_best_model
+
             df = self._fetch_history(symbol, exchange, interval, lookback_days)
-            best = get_best_model(df, symbol=symbol, exchange=exchange)
-            best.update({
-                "symbol": symbol,
-                "exchange": exchange,
-                "interval": interval,
-                "data_source": "broker",
-            })
+            best = get_best_model(ForecastRequest(df, symbol, exchange))
+            best.update(
+                {
+                    "symbol": symbol,
+                    "exchange": exchange,
+                    "interval": interval,
+                    "data_source": "broker",
+                }
+            )
             return self.to_json(best)
 
         except RetryAgentRun:
             raise
-        except Exception as exc:
+        except Exception:
             logger.exception("forecast_best failed")
-            return wrap_tool_result({"error": str(exc)})
+            return self.wrap_result(
+                "forecast_best",
+                {
+                    "ok": False,
+                    "error": (
+                        "The forecast could not be completed. Try again later; "
+                        "if it continues, contact your administrator."
+                    ),
+                },
+            )

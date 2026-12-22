@@ -885,3 +885,475 @@ class TestTheInstrumentCardsStripCarriesItsReference:
         assert section is not None
         assert (section["reference_close"], section["reference_source"]) == (1305.0, "first_bar")
         assert any("previous session's close could not be read" in notice for notice in notices)
+
+
+# ---------------------------------------------------------------------------
+# forecast model names
+# ---------------------------------------------------------------------------
+
+
+class TestForecastModelNames:
+    """A model's spelling resolves to the runner's key, not to an uppercased one.
+
+    The runner matches a name exactly. Uppercasing "BiLSTM" produces "BILSTM",
+    which is not a key, so the lookup has to keep the canonical spelling.
+    """
+
+    @pytest.mark.parametrize(
+        ("spelling", "canonical"),
+        [
+            ("LSTM", "LSTM"),
+            ("lstm", "LSTM"),
+            ("BiLSTM", "BiLSTM"),
+            ("bilstm", "BiLSTM"),
+            ("BILSTM", "BiLSTM"),
+            ("GRU", "GRU"),
+            ("gru", "GRU"),
+            ("CNN-LSTM", "CNN-LSTM"),
+            ("cnn-lstm", "CNN-LSTM"),
+            ("Cnn-Lstm", "CNN-LSTM"),
+            ("  cnn-lstm  ", "CNN-LSTM"),
+        ],
+    )
+    def test_a_spelling_resolves_to_the_canonical_key(self, spelling, canonical):
+        from services.forecast.models import canonical_model_name
+
+        assert canonical_model_name(spelling) == canonical
+
+    @pytest.mark.parametrize("spelling", ["", "transformer", "CNN_LSTM", "auto", None])
+    def test_an_unknown_spelling_is_not_guessed(self, spelling):
+        from services.forecast.models import canonical_model_name
+
+        assert canonical_model_name(spelling) is None
+
+    def test_the_resolved_names_are_the_runners_keys(self):
+        from services.forecast.models import MODEL_NAMES, canonical_model_name
+
+        assert _model_map_keys() == MODEL_NAMES
+        assert {canonical_model_name(name) for name in MODEL_NAMES} == set(MODEL_NAMES)
+
+    def test_the_tool_passes_the_canonical_name_to_the_runner(self, monkeypatch):
+        import sys
+        import types
+
+        import pandas as pd
+
+        from services.agent.tools.forecast import ForecastToolkit
+
+        asked: list[str] = []
+
+        class ForecastRequest:
+            def __init__(self, df, symbol, exchange):
+                self.df = df
+                self.symbol = symbol
+                self.exchange = exchange
+
+        def run_forecast(request, *, model_name):
+            asked.append(model_name)
+            assert request.symbol == "INFY"
+            assert request.exchange == "NSE"
+            return {"model": model_name, "status": "ok"}
+
+        # The runner is imported where the tool calls it. A module already
+        # imported (TensorFlow present) is patched in place; otherwise the
+        # stub is what that import finds, so the call never loads TensorFlow.
+        runner = sys.modules.get("services.forecast.runner")
+        if runner is None:
+            runner = types.ModuleType("services.forecast.runner")
+            monkeypatch.setitem(sys.modules, "services.forecast.runner", runner)
+        # The auto path imports both names, so a stub that only has the one the
+        # call uses still fails the import.
+        monkeypatch.setattr(runner, "ForecastRequest", ForecastRequest, raising=False)
+        monkeypatch.setattr(runner, "run_forecast", run_forecast, raising=False)
+        monkeypatch.setattr(runner, "get_best_model", lambda *_a, **_k: {}, raising=False)
+
+        kit = ForecastToolkit(ToolContext(api_key="k"))
+        monkeypatch.setattr(kit, "_fetch_history", lambda *_args: pd.DataFrame({"close": [1.0]}))
+
+        kit.forecast_symbol("INFY", "NSE", model="bilstm")
+        kit.forecast_symbol("INFY", "NSE", model="cnn-lstm")
+
+        assert asked == ["BiLSTM", "CNN-LSTM"]
+
+
+class TestForecastCache:
+    """The cache key covers the trained features and cannot leave its directory.
+
+    These checks use stand-in objects, not a trained network, so they run
+    without TensorFlow.
+    """
+
+    def test_a_changed_high_or_low_misses_and_an_unchanged_window_hits(self, tmp_path):
+        import pandas as pd
+
+        from services.forecast.registry import CacheKey, ForecastModelRegistry, training_fingerprint
+
+        bars = pd.DataFrame(
+            {
+                "close": [10.0, 11.0, 12.0],
+                "high": [10.5, 11.5, 12.5],
+                "low": [9.5, 10.5, 11.5],
+            }
+        )
+        changed_high = bars.copy()
+        changed_high.loc[2, "high"] = 20.0
+        changed_low = bars.copy()
+        changed_low.loc[2, "low"] = 1.0
+        same = bars.copy()
+
+        assert training_fingerprint(changed_high) != training_fingerprint(bars)
+        assert training_fingerprint(changed_low) != training_fingerprint(bars)
+        assert training_fingerprint(same) == training_fingerprint(bars)
+
+        registry = ForecastModelRegistry(cache_dir=str(tmp_path))
+        key = CacheKey("INFY", "NSE", "LSTM", 10, 64)
+        registry.save_model(key, model="stand-in", scaler="scale", df=bars)
+        assert registry.get_cached_model(key, bars) is not None
+        assert registry.get_cached_model(key, changed_high) is None
+
+    def test_nse_index_exchange_is_a_safe_cache_name(self, tmp_path):
+        import pandas as pd
+
+        from services.forecast.registry import CacheKey, ForecastModelRegistry
+
+        bars = pd.DataFrame({"close": [100.0, 101.0], "high": [102.0, 103.0], "low": [98.0, 99.0]})
+        registry = ForecastModelRegistry(cache_dir=str(tmp_path))
+        key = CacheKey("NIFTY", "NSE_INDEX", "LSTM", 10, 64)
+
+        signature = registry.save_model(key, model="index", scaler="scale", df=bars)
+
+        assert signature.startswith("NSE_INDEX_NIFTY_LSTM_")
+        cached = registry.get_cached_model(key, bars)
+        assert cached is not None
+        assert cached[0] == "index"
+
+    def test_fingerprint_matches_prepared_rows_and_covers_all_training_inputs(self):
+        import pandas as pd
+
+        from services.forecast.registry import training_fingerprint
+        from services.forecast.windows import prepare_model_data
+
+        bars = pd.DataFrame(
+            {
+                "close": [1000.0, 1001.0, 1002.0, 1003.0],
+                "high": [1002.0, 1003.0, 1004.0, 1005.0],
+                "low": [998.0, 999.0, 1000.0, 1001.0],
+            }
+        )
+        formatted = bars.astype(str)
+        formatted.loc[1, "close"] = "1,001"
+        formatted.loc[1, "high"] = "1,003"
+        formatted.loc[1, "low"] = "999"
+        dropped_nan = pd.DataFrame(
+            [
+                *bars.to_dict(orient="records")[:2],
+                {"close": float("nan"), "high": float("nan"), "low": float("nan")},
+                *bars.to_dict(orient="records")[2:],
+            ]
+        )
+
+        assert prepare_model_data(bars)[1].equals(prepare_model_data(formatted)[1])
+        assert training_fingerprint(bars) == training_fingerprint(formatted)
+        assert training_fingerprint(bars) == training_fingerprint(dropped_nan)
+
+        changed_close = bars.copy()
+        changed_close.loc[1, "close"] = 1001.25
+        changed_high = bars.copy()
+        changed_high.loc[1, "high"] = 1003.25
+        changed_low = bars.copy()
+        changed_low.loc[1, "low"] = 998.75
+        long_history = pd.DataFrame(
+            {
+                "close": [1000.0 + index for index in range(60)],
+                "high": [1002.0 + index for index in range(60)],
+                "low": [998.0 + index for index in range(60)],
+            }
+        )
+        changed_early_training_input = long_history.copy()
+        changed_early_training_input.loc[1, "close"] = 1001.5
+
+        assert training_fingerprint(changed_close) != training_fingerprint(bars)
+        assert training_fingerprint(changed_high) != training_fingerprint(bars)
+        assert training_fingerprint(changed_low) != training_fingerprint(bars)
+        assert training_fingerprint(changed_early_training_input) != training_fingerprint(
+            long_history
+        )
+
+    def test_61_raw_bars_change_cache_when_a_consumed_high_changes(self, tmp_path):
+        import pandas as pd
+
+        from services.forecast.registry import CacheKey, ForecastModelRegistry
+        from services.forecast.windows import prepare_model_data
+
+        bars = pd.DataFrame(
+            {
+                "close": [1000.0 + index for index in range(61)],
+                "high": [1002.0 + index for index in range(61)],
+                "low": [998.0 + index for index in range(61)],
+            }
+        )
+        changed_high = bars.copy()
+        changed_high.loc[1, "high"] += 0.5
+        original_model_input = prepare_model_data(bars)[1]
+        changed_model_input = prepare_model_data(changed_high)[1]
+        key = CacheKey("INFY", "NSE", "LSTM", 10, 64)
+        registry = ForecastModelRegistry(cache_dir=str(tmp_path))
+
+        assert (
+            original_model_input.iloc[0]["high_spread"]
+            != changed_model_input.iloc[0]["high_spread"]
+        )
+        registry.save_model(key, model="stand-in", scaler="scale", df=bars)
+
+        assert registry.get_cached_model(key, bars) is not None
+        assert registry.get_cached_model(key, changed_high) is None
+
+
+class TestForecastHistoryFetch:
+    """The forecast tool uses the history service's internal-call contract."""
+
+    def test_fetch_preserves_minute_interval_and_parses_service_response(self, monkeypatch):
+        from services.agent.tools import forecast as forecast_module
+        from services.agent.tools.forecast import ForecastToolkit
+
+        calls = []
+
+        def fake_service_call(fn, *args, **kwargs):
+            calls.append((fn, args, kwargs))
+            return {
+                "status": "success",
+                "data": [
+                    {"close": "1,000", "high": "1,002", "low": "998"},
+                    {"close": "1,001", "high": "1,003", "low": "999"},
+                ],
+            }
+
+        toolkit = ForecastToolkit(ToolContext(api_key="test-key"))
+        monkeypatch.setattr(toolkit, "service_call", fake_service_call)
+
+        result = toolkit._fetch_history("INFY", "NSE", interval="1m", lookback_days=30)
+
+        assert calls[0][0] is forecast_module.get_history
+        assert calls[0][1][0:3] == ("INFY", "NSE", "1m")
+        assert calls[0][2] == {}
+        assert result["close"].tolist() == [1000, 1001]
+
+
+class TestForecastCachePaths:
+    """Cache paths and replacements remain confined and atomic."""
+
+    def test_invalid_pickle_protocol_is_a_miss_and_save_replaces_it(self, tmp_path):
+        import pandas as pd
+
+        from services.forecast.registry import CacheKey, ForecastModelRegistry
+
+        bars = pd.DataFrame({"close": [100.0, 101.0], "high": [102.0, 103.0], "low": [98.0, 99.0]})
+        registry = ForecastModelRegistry(cache_dir=str(tmp_path))
+        key = CacheKey("INFY", "NSE", "LSTM", 10, 64)
+        signature = registry.save_model(key, model="original", scaler="scale", df=bars)
+        cache_path = registry._model_path(signature)
+        cache_path.write_bytes(b"\x80\xffinvalid protocol")
+
+        assert registry.get_cached_model(key, bars) is None
+
+        registry.save_model(key, model="replacement", scaler="scale", df=bars)
+        cached = registry.get_cached_model(key, bars)
+        assert cached is not None
+        assert cached[0] == "replacement"
+
+    def test_a_separator_in_the_symbol_is_refused_before_a_path_is_built(self, tmp_path):
+        import pandas as pd
+
+        from services.forecast.registry import CacheKey, ForecastModelRegistry
+
+        outside = tmp_path.parent / "escaped.pkl"
+        bars = pd.DataFrame({"close": [1.0], "high": [2.0], "low": [0.5]})
+        registry = ForecastModelRegistry(cache_dir=str(tmp_path / "cache"))
+
+        for key in (
+            CacheKey("../escaped", "NSE", "LSTM", 10, 64),
+            CacheKey("INFY", "../escaped", "LSTM", 10, 64),
+            CacheKey("INFY/NSE", "NSE", "LSTM", 10, 64),
+            CacheKey("INFY", "NSE", "../LSTM", 10, 64),
+        ):
+            with pytest.raises(ValueError):
+                registry.save_model(key, model="stand-in", scaler="scale", df=bars)
+            with pytest.raises(ValueError):
+                registry.get_cached_model(key, bars)
+
+        assert not outside.exists()
+        assert list((tmp_path / "cache").glob("*.pkl")) == []
+
+    def test_a_failed_write_keeps_the_existing_entry_and_no_temporary(self, tmp_path, monkeypatch):
+        import pickle
+
+        import pandas as pd
+
+        from services.forecast import registry as registry_module
+        from services.forecast.registry import CacheKey, ForecastModelRegistry
+
+        bars = pd.DataFrame({"close": [1.0], "high": [2.0], "low": [0.5]})
+        registry = ForecastModelRegistry(cache_dir=str(tmp_path))
+        key = CacheKey("INFY", "NSE", "LSTM", 10, 64)
+        registry.save_model(key, model="kept", scaler="scale", df=bars)
+        original_dump = pickle.dump
+
+        def fail_dump(_payload, _handle):
+            raise pickle.PicklingError("serialization failed")
+
+        monkeypatch.setattr(registry_module.pickle, "dump", fail_dump)
+        with pytest.raises(pickle.PicklingError):
+            registry.save_model(key, model="replacement", scaler="scale", df=bars)
+
+        loaded = registry.get_cached_model(key, bars)
+        assert loaded is not None
+        assert loaded[0] == "kept"
+        assert list(tmp_path.glob(".forecast-*")) == []
+
+        monkeypatch.setattr(registry_module.pickle, "dump", original_dump)
+
+        def fail_replace(_source, _destination):
+            raise OSError("replacement failed")
+
+        monkeypatch.setattr(registry_module.os, "replace", fail_replace)
+        with pytest.raises(OSError, match="replacement failed"):
+            registry.save_model(key, model="replacement", scaler="scale", df=bars)
+
+        loaded_after_replace_failure = registry.get_cached_model(key, bars)
+        assert loaded_after_replace_failure is not None
+        assert loaded_after_replace_failure[0] == "kept"
+        assert list(tmp_path.glob(".forecast-*")) == []
+
+
+class TestForecastHoldout:
+    """A holdout price never sets the scale, and the newest target is a sample.
+
+    Both are pure array checks. They do not build a network, so they run
+    without TensorFlow.
+    """
+
+    def test_the_newest_target_is_a_sample_and_earlier_ones_stay(self):
+        import numpy as np
+
+        from services.forecast.windows import supervised_windows
+
+        rows = np.arange(12, dtype=float).reshape(6, 2)
+        windows, targets = supervised_windows(rows, time_step=3)
+
+        # Six rows and a window of three leave three samples, not two: the
+        # last row is a target. The first window is unchanged.
+        assert windows.shape == (3, 3, 2)
+        assert np.array_equal(windows[0], rows[:3])
+        assert np.array_equal(targets[-1], rows[-1])
+        assert np.array_equal(targets[0], rows[3])
+
+    def test_a_short_series_has_no_window(self):
+        import numpy as np
+
+        from services.forecast.windows import supervised_windows
+
+        windows, targets = supervised_windows(np.ones((3, 2)), time_step=3)
+
+        assert windows.shape == (0, 3, 2)
+        assert targets.shape == (0, 2)
+
+    def test_a_holdout_extreme_does_not_change_the_training_scale(self):
+        import numpy as np
+        import pandas as pd
+
+        from services.forecast.windows import scale_after_split
+
+        class _RangeScaler:
+            """Min-max over columns, the contract these windows rely on."""
+
+            def fit_transform(self, values):
+                self.low = values.min(axis=0)
+                self.span = values.max(axis=0) - self.low
+                return self.transform(values)
+
+            def transform(self, values):
+                return (values - self.low) / self.span
+
+        train = pd.DataFrame({"close": [10.0, 20.0, 30.0, 40.0]})
+        quiet = pd.concat([train, pd.DataFrame({"close": [25.0, 35.0]})], ignore_index=True)
+        spiked = pd.concat([train, pd.DataFrame({"close": [25.0, 1000.0]})], ignore_index=True)
+
+        scaled_quiet, holdout_quiet = scale_after_split(quiet, _RangeScaler(), len(train))
+        scaled_spiked, holdout_spiked = scale_after_split(spiked, _RangeScaler(), len(train))
+
+        assert np.allclose(scaled_quiet, scaled_spiked)
+        assert np.allclose(scaled_quiet[0], [0.0])
+        assert np.allclose(scaled_quiet[-1], [1.0])
+        # The shared holdout row keeps the training scale. The spike sits
+        # outside that range, so it scales past 1 instead of pulling the
+        # training maximum down to meet it.
+        assert np.allclose(holdout_quiet[0], holdout_spiked[0])
+        assert holdout_spiked[-1, 0] > 1
+        assert not np.allclose(holdout_quiet[-1], holdout_spiked[-1])
+
+    def test_each_model_splits_before_it_scales(self):
+        import ast
+        from pathlib import Path
+
+        for name in ("lstm.py", "bilstm.py", "gru.py", "cnn_lstm.py"):
+            source = Path("services/forecast", name).read_text(encoding="utf-8")
+            tree = ast.parse(source)
+            assert "fit_transform" not in source
+            assert "scale_after_split" in source
+            assert "supervised_windows" in source
+            public = {
+                node.name
+                for node in ast.walk(tree)
+                if isinstance(node, ast.FunctionDef) and not node.name.startswith("_")
+            }
+            expected = {"fit", "predict", "evaluate", "run"}
+            assert expected <= public
+            for node in ast.walk(tree):
+                if isinstance(node, ast.FunctionDef) and node.name in expected:
+                    assert ast.get_docstring(node), node.name
+
+    def test_the_runner_fits_each_fold_before_it_transforms_the_holdout(self):
+        import ast
+        from pathlib import Path
+
+        source = Path("services/forecast/runner.py").read_text(encoding="utf-8")
+        # The old path scaled the whole series, then split. Fitting inside
+        # the fold loop, and transforming the holdout after that fit, is the
+        # path that keeps a later fold's prices out of this fold's scale.
+        fit_at = source.index("model.scaler.fit_transform(train_raw)")
+        transform_at = source.index("model.scaler.transform(test_raw)")
+        assert fit_at < transform_at
+        assert "fit_transform(df_model)" not in source
+        loop = next(
+            node
+            for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.For)
+            and isinstance(node.target, ast.Tuple)
+            and [item.id for item in node.target.elts if isinstance(item, ast.Name)]
+            == ["train_raw", "test_raw"]
+        )
+        assert fit_at > source.index("for train_raw, test_raw in splits:")
+        assert any(
+            isinstance(call, ast.Call) and ast.unparse(call.func).endswith("fit_transform")
+            for call in ast.walk(loop)
+        )
+
+
+def _model_map_keys() -> tuple[str, ...]:
+    """Return the MODEL_MAP keys, read from the runner without importing it.
+
+    Importing the runner loads TensorFlow, which this check does not need. The
+    dict is a literal, so its keys are the mapping the runner matches against.
+    """
+    import ast
+    from pathlib import Path
+
+    source = Path("services/forecast/runner.py").read_text(encoding="utf-8")
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "MODEL_MAP" for target in node.targets
+        ):
+            if not isinstance(node.value, ast.Dict):
+                break
+            return tuple(key.value for key in node.value.keys if isinstance(key, ast.Constant))
+    raise AssertionError("MODEL_MAP is not a dict literal in services/forecast/runner.py")
