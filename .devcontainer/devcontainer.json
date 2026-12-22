@@ -18,6 +18,7 @@
   "remoteUser": "${localEnv:USER}",
   "overrideCommand": false,
   "shutdownAction": "stopContainer",
+  "runArgs": ["--gpus=all"],
   "forwardPorts": [5000, 5173, 8765],
   "portsAttributes": {
     "5000": {
@@ -30,7 +31,7 @@
       "label": "OpenAlgo WebSocket"
     }
   },
-  "postCreateCommand": "uv sync && cd frontend && npm ci",
+  "postCreateCommand": "uv sync --group forecasting && cd frontend && npm ci",
   "containerEnv": {
     "TZ": "Asia/Kolkata",
     "OPENUI_TELEMETRY_DISABLED": "1"
@@ -49,19 +50,7 @@
       "settings": {
         "python.defaultInterpreterPath": "${workspaceFolder}/.venv/bin/python",
         "python.terminal.activateEnvironment": false,
-        "editor.formatOnSave": true,
-        "[python]": {
-          "editor.defaultFormatter": "charliermarsh.ruff"
-        },
-        "[javascript]": {
-          "editor.defaultFormatter": "biomejs.biome"
-        },
-        "[typescript]": {
-          "editor.defaultFormatter": "biomejs.biome"
-        },
-        "[typescriptreact]": {
-          "editor.defaultFormatter": "biomejs.biome"
-        }
+        "editor.formatOnSave": true
       }
     }
   }

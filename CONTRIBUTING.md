@@ -137,6 +137,13 @@ WebSocket ports are forwarded automatically. The first backend start creates
 the local `.env` with fresh development secrets; broker credentials are only
 needed for broker-connected features.
 
+The Dev Container requests all NVIDIA GPUs and installs the optional
+TensorFlow CUDA dependencies. GPU use requires a Linux x86_64 host with a
+supported NVIDIA GPU, driver, and NVIDIA Container Toolkit configured for
+Docker. Verify GPU access in the container with
+`uv run --group forecasting python -c "import tensorflow as tf; print(tf.config.list_physical_devices('GPU'))"`.
+Without host GPU passthrough, the Dev Container cannot start.
+
 #### Manual Setup
 
 ```bash

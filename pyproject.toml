@@ -307,3 +307,7 @@ dev = [
     "pytest-timeout>=2.4.0",
     "ruff>=0.14.14",
 ]
+# TensorFlow's CUDA runtime is large and requires NVIDIA GPU passthrough.
+forecasting = [
+    "tensorflow[and-cuda]>=2.16.0 ; python_full_version < '3.13' and platform_machine == 'x86_64' and sys_platform == 'linux'",
+]
