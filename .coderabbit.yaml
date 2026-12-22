@@ -1,0 +1,195 @@
+# CodeRabbit Configuration for OpenAlgo
+# Broker-agnostic open-source trading automation platform
+# https://github.com/openalgo/openalgo
+# Schema: https://www.coderabbit.ai/integrations/schema.v2.json
+
+# Set the tone of reviews and chat (max 250 characters).
+tone_instructions: >
+  Prioritize security, correctness, and financial-safety issues.
+  Flag anything that could cause trading loss, leaked credentials, or unsafe broker calls.
+
+# =============================================================================
+# REVIEW SETTINGS
+# =============================================================================
+reviews:
+  # High-level review summary in the PR description / walkthrough
+  high_level_summary: true
+  poem: false
+
+  # Review PRs automatically, including incremental reviews on each push.
+  # Drafts are skipped. Push-to-branch review is not a separate setting:
+  # auto_incremental_review covers new commits on an open PR.
+  auto_review:
+    enabled: true
+    drafts: false
+    auto_incremental_review: true
+
+  # Use Ruff (configured in pyproject.toml) for Python linting.
+  # Secret scanners cover the former no-hardcoded-secrets rule.
+  # actionlint covers CI workflow safety.
+  tools:
+    ruff:
+      enabled: true
+    gitleaks:
+      enabled: true
+    trufflehog:
+      enabled: true
+    actionlint:
+      enabled: true
+
+  # Skip generated, local, and user-owned paths.
+  # Patterns starting with "!" are exclusions.
+  path_filters:
+    - "!**/__pycache__/**"
+    - "!**/*.pyc"
+    - "!frontend/node_modules/**"
+    - "!frontend/dist/**"
+    - "!frontend/build/**"
+    - "!.venv/**"
+    - "!venv/**"
+    - "!log/**"
+    - "!logs/**"
+    - "!tmp/**"
+    - "!**/*.log"
+    - "!db/**"
+    - "!**/*.db"
+    - "!**/*.sqlite"
+    - "!strategies/**"
+    - "!package-lock.json"
+    - "!yarn.lock"
+    - "!poetry.lock"
+    - "!.idea/**"
+    - "!.vscode/**"
+    - "!**/*.swp"
+    - "!**/*.swo"
+
+  # Path-specific review guidance. Each path must be a single glob string.
+  path_instructions:
+    # Core trading services - highest scrutiny
+    - path: "services/**/*.py"
+      instructions: |
+        CRITICAL: These are financial/trading services. Pay special attention to:
+        - Order execution correctness and idempotency
+        - Authentication/authorization checks
+        - Broker API integration safety
+        - Race conditions in position/order state
+        - Proper error handling for broker failures
+        - Audit logging for all order-related operations
+        - Never suggest changes that could cause financial loss
+        - Broker API calls should use async patterns where possible
+        - Public methods should have docstrings
+
+    # Agent/AI tooling - security critical
+    - path: "services/agent/**/*.py"
+      instructions: |
+        CRITICAL: AI agent execution path. Review for:
+        - Tool authorization and approval gates
+        - Prompt injection vulnerabilities
+        - Untrusted model output handling
+        - Proper capability gating (trading_enabled, etc.)
+        - Context isolation between conversations
+        - Memory/search injection risks
+        - Approval workflows for mutating actions
+
+    # Forecasting service - deep learning
+    - path: "services/forecast/**/*.py"
+      instructions: |
+        Review for:
+        - Proper broker-only data sourcing (no external nselib calls)
+        - Model caching correctness and cache invalidation
+        - Walk-forward validation implementation
+        - TensorFlow model lifecycle management
+        - Memory leaks in model registry
+        - Proper error handling for model inference failures
+
+    # Database layer
+    - path: "database/**/*.py"
+      instructions: |
+        Review for:
+        - SQL injection prevention (use parameterized queries)
+        - Transaction handling and rollback logic
+        - Connection pooling configuration
+        - Sensitive data handling (credentials, API keys)
+        - Migration safety and backward compatibility
+
+    # Broker integrations
+    - path: "broker/**/*.py"
+      instructions: |
+        CRITICAL: External broker API integrations. Review for:
+        - Authentication token handling and refresh
+        - Rate limiting compliance
+        - Proper error mapping from broker responses
+        - WebSocket connection resilience
+        - Order placement idempotency
+        - Position reconciliation logic
+        - Broker API calls should use async patterns where possible
+
+    # Frontend code
+    - path: "frontend/**"
+      instructions: |
+        Review for:
+        - XSS prevention in dynamic content
+        - Proper input sanitization
+        - WebSocket message validation
+        - Sensitive data exposure in client state
+        - Performance: avoid unnecessary re-renders
+
+    # Test files
+    - path: "test/**/*.py"
+      instructions: |
+        Review for:
+        - Test isolation and cleanup
+        - Proper mocking of external services
+        - Coverage of error paths
+        - No hardcoded credentials or tokens
+
+    # Configuration and docs (one glob per entry)
+    - path: "**/*.md"
+      instructions: |
+        Review for:
+        - Documentation accuracy and completeness
+        - Configuration security (no secrets in files)
+        - Breaking change documentation
+
+    - path: "**/*.yaml"
+      instructions: |
+        Review for:
+        - Documentation accuracy and completeness
+        - Configuration security (no secrets in files)
+        - Breaking change documentation
+
+    - path: "**/*.yml"
+      instructions: |
+        Review for:
+        - Documentation accuracy and completeness
+        - Configuration security (no secrets in files)
+        - Breaking change documentation
+
+    - path: "docs/**"
+      instructions: |
+        Review for:
+        - Documentation accuracy and completeness
+        - Configuration security (no secrets in files)
+        - Breaking change documentation
+
+    # Scripts and automation
+    - path: "scripts/**"
+      instructions: |
+        Review for:
+        - Script safety and error handling
+        - Dependency update automation correctness
+
+    - path: ".github/workflows/**"
+      instructions: |
+        Review for:
+        - CI/CD security (secrets handling, permissions)
+        - Script safety and error handling
+        - Dependency update automation correctness
+
+# =============================================================================
+# CHAT SETTINGS
+# =============================================================================
+chat:
+  # Reply to questions in review threads without requiring an @coderabbitai mention.
+  # There is no context_lines setting; CodeRabbit chooses its own context window.
+  auto_reply: true
