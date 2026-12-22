@@ -794,6 +794,30 @@ class TestOiProfile:
         assert [query["expiry"] for query in searched] == ["24-NOV-26"]
 
 
+@pytest.mark.parametrize(
+    ("premium_change", "oi_change", "expected"),
+    [
+        (1.0, 1.0, "Long Buildup"),
+        (-1.0, 1.0, "Short Buildup"),
+        (1.0, -1.0, "Short Covering"),
+        (-1.0, -1.0, "Long Unwinding"),
+        (0.0, 1.0, "No clear signal"),
+        (1.0, 0.0, "No clear signal"),
+        (None, 1.0, "Unavailable"),
+        (1.0, None, "Unavailable"),
+        (float("nan"), 1.0, "Unavailable"),
+    ],
+)
+def test_option_buildup_requires_valid_price_and_oi_changes(premium_change, oi_change, expected):
+    assert oi_profile_service.classify_option_buildup(premium_change, oi_change) == expected
+
+
+def test_option_premium_move_uses_valid_open_and_live_prices():
+    assert oi_profile_service._premium_change_percent(100.0, 110.0) == 10.0
+    assert oi_profile_service._premium_change_percent(0.0, 110.0) is None
+    assert oi_profile_service._premium_change_percent(100.0, float("inf")) is None
+
+
 class TestAgentVolSurface:
     def test_the_agent_is_told_what_the_surface_leaves_out(self, monkeypatch):
         pytest.importorskip("agno", reason="the agent's toolkits need agno")

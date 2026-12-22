@@ -136,6 +136,8 @@ Futures candlestick with OI profile overlay.
 - Futures candles as the primary price chart
 - **OI butterfly** showing CE vs PE OI distribution
 - **Daily OI change** across strikes
+- **Per-strike buildup labels** combine the option premium move from today's open with daily OI change; missing broker history is omitted rather than treated as zero, so no label is inferred from incomplete data
+- The labels describe the observed price/OI combination, not a forecast
 - Combines price action with positioning data in one view
 
 ### 14. Sector Rotation (`/sector-rotation`)

@@ -8,6 +8,23 @@ fix, live in [docs/releases](releases/).
 
 ## [2.0.4.3] - not yet released
 
+### Agent: price-action context on the chart
+
+- **A chart analysis includes price-action structure.** Alongside the existing
+  trend, swing, momentum and support/resistance analysis, `analyse_chart`
+  reports close-confirmed BOS/CHoCH events, candidate order blocks and
+  three-candle gaps with whether later candles touched or filled them, plus
+  previous-session levels and close-confirmed rejection/reclaim patterns.
+  These are heuristic candle patterns, not verified institutional activity or
+  order flow.
+
+### Options: per-strike buildup context
+
+- **OI Profile labels each strike's options flow.** The chart hover shows Long
+  Buildup, Short Buildup, Short Covering or Long Unwinding from the premium move
+  since today's open and the daily OI change. When either input is unavailable,
+  the label is not inferred from zero.
+
 ### Agent: a connector's own view in the chat (MCP Apps)
 
 - **A connector that draws shows its drawing.** When a connector's tool comes

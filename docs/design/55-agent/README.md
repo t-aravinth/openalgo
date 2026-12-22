@@ -3438,6 +3438,13 @@ Geometry is computed from real bars server-side, in
 `services/agent/chart_geometry.py`. The model narrates; it does not invent a
 price.
 
+`analyse_chart` also returns close-confirmed BOS/CHoCH events, candidate order
+blocks and three-candle gaps with their later touch/fill state, all from the
+same broker-sourced candles. It includes previous-session high/low/close and
+flags a high rejection or low reclaim only when the latest session closes back
+inside that level. The labels are heuristic price-action patterns: they are
+not evidence of institutional activity or verified order flow.
+
 The panel's `ModelPicker` is `/agent`'s, engines included, and its model
 follows the same rules: a chat keeps the model it was asked on, and a new one
 runs on the bot's model, which for the built-in bot is the default. A chat

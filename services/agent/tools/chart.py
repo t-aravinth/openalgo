@@ -70,6 +70,7 @@ from agno.exceptions import RetryAgentRun
 
 from services.agent import chart_contract as cc
 from services.agent import chart_geometry as geom
+from services.agent import price_action_structure
 from services.agent.frames import ChartCommand
 from services.agent.indicators.compute import IndicatorError, compute
 from services.agent.prompts import wrap_tool_result
@@ -354,8 +355,8 @@ class ChartToolkit(OpenAlgoToolkit):
 
         One candle fetch answers all three, so this is one call rather than
         three. Everything it reports is computed here from real bars: the swing
-        sequence, the slope of the fitted rails, the period range, and RSI, MACD,
-        ADX and ATR from the same candles.
+        sequence, the slope of the fitted rails, the period range, momentum
+        indicators, and heuristic price-action structure.
 
         Args:
             lookback_bars: How many candles to analyse, 60 to 1500. Pass 0 for
@@ -363,9 +364,11 @@ class ChartToolkit(OpenAlgoToolkit):
 
         Returns:
             JSON with the instrument and the window, a direction and a structure
-            verdict built from the swing highs and lows, the slope per bar, the
-            period high, low and change, and the latest reading and direction of
-            each momentum indicator with a one line verdict.
+            verdict built from the swing highs and lows, close-confirmed BOS and
+            CHoCH events, candidate order blocks, three-candle gaps and their
+            touch/fill state, prior-session levels and rejection/reclaim patterns,
+            the slope per bar, the period range and momentum readings. Price-action
+            labels are heuristic and are not verified institutional order flow.
         """
         view = self._view
         if not view.is_open:
@@ -423,6 +426,7 @@ class ChartToolkit(OpenAlgoToolkit):
             "swing_highs": [round(pivot.price, 4) for pivot in highs[-6:]],
             "swing_lows": [round(pivot.price, 4) for pivot in lows[-6:]],
             "momentum": self._momentum(window),
+            "price_action_detail": price_action_structure.analyse(bars, lo, hi),
         }
         return self._wrapped("analyse_chart", payload, symbol=view.symbol)
 

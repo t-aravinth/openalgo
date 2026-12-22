@@ -280,12 +280,23 @@ export default function OIProfile() {
     const strikes = oiChain.map((item) => item.strike)
     const ceOI = oiChain.map((item) => item.ce_oi)
     const peOI = oiChain.map((item) => -item.pe_oi) // negative for left side
-    const ceOIChange = oiChain.map((item) => item.ce_oi_change)
-    const peOIChange = oiChain.map((item) => -item.pe_oi_change)
+    const ceOIChange = oiChain.map((item) => item.ce_oi_change ?? Number.NaN)
+    const peOIChange = oiChain.map((item) =>
+      item.pe_oi_change === null ? Number.NaN : -item.pe_oi_change
+    )
 
     // Custom data for hover on PE (show absolute values)
     const peOIAbs = oiChain.map((item) => item.pe_oi)
-    const peOIChangeAbs = oiChain.map((item) => item.pe_oi_change)
+    const ceBuildup = oiChain.map((item) => item.ce_buildup)
+    const peBuildup = oiChain.map((item) => item.pe_buildup)
+    const changeLabel = (change: number | null) =>
+      change === null ? 'Unavailable' : change.toLocaleString('en-IN')
+    const percentLabel = (change: number | null) =>
+      change === null ? 'Unavailable' : `${change.toFixed(2)}%`
+    const ceOIChangeLabel = oiChain.map((item) => changeLabel(item.ce_oi_change))
+    const peOIChangeLabel = oiChain.map((item) => changeLabel(item.pe_oi_change))
+    const cePremiumChange = oiChain.map((item) => percentLabel(item.ce_premium_change_pct))
+    const pePremiumChange = oiChain.map((item) => percentLabel(item.pe_premium_change_pct))
 
     // Tick labels for candle x-axis (show every Nth)
     const total = candleTimes.length
@@ -345,7 +356,11 @@ export default function OIProfile() {
         marker: { color: themeColors.ceChange },
         xaxis: 'x3',
         yaxis: 'y',
-        hovertemplate: '<b>%{y} CE</b><br>Change: %{x:,.0f}<extra></extra>',
+        customdata: ceBuildup,
+        text: cePremiumChange,
+        hovertext: ceOIChangeLabel,
+        hovertemplate:
+          '<b>%{y} CE</b><br>OI change: %{hovertext}<br>Premium move: %{text}<br>Buildup: %{customdata}<extra></extra>',
         showlegend: false,
       },
       // Column 3: PE OI Change (left side - negative)
@@ -358,8 +373,11 @@ export default function OIProfile() {
         marker: { color: themeColors.peChange },
         xaxis: 'x3',
         yaxis: 'y',
-        customdata: peOIChangeAbs,
-        hovertemplate: '<b>%{y} PE</b><br>Change: %{customdata:,.0f}<extra></extra>',
+        customdata: peOIChangeLabel,
+        text: peBuildup,
+        hovertext: pePremiumChange,
+        hovertemplate:
+          '<b>%{y} PE</b><br>OI change: %{customdata}<br>Premium move: %{hovertext}<br>Buildup: %{text}<extra></extra>',
         showlegend: false,
       },
     ]
@@ -593,6 +611,11 @@ export default function OIProfile() {
       )}
 
       {/* Chart */}
+      <p className="text-sm text-muted-foreground">
+        Buildup labels compare the option premium with today’s open and open interest with the
+        previous session. Missing history is omitted rather than treated as zero; refresh later to
+        try again.
+      </p>
       <Card>
         <CardContent className="p-2 sm:p-4">
           {isLoading && !profileData ? (

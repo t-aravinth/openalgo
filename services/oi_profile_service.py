@@ -8,9 +8,11 @@ Three panels:
   3. Daily OI change butterfly (CE change right, PE change left)
 
 Current OI is fetched efficiently via option chain (multiquotes).
-Daily OI change is computed from daily history (parallel execution).
+Daily OI change is computed from daily history. Option buildup labels combine
+that change with the option premium move from the session open.
 """
 
+import math
 import time
 from datetime import datetime, timedelta
 from typing import Any
@@ -49,12 +51,39 @@ def _oi_change_deadline() -> float | None:
 
 
 def _oi_change_note(loaded: int, requested: int) -> str:
-    """The sentence shown when the daily OI change covers only some contracts."""
+    """Explain that a complete previous-session baseline is unavailable."""
     return (
-        f"Loading the previous day's OI took too long, so the daily OI change is "
-        f"shown for {loaded} of {requested} option contracts. Refresh in a minute "
-        f"to load the rest."
+        f"Previous-session OI is unavailable for some contracts. Daily OI change is shown for "
+        f"{loaded} of {requested} option contracts. Refresh later to try again."
     )
+
+
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    result = float(value)
+    return result if math.isfinite(result) else None
+
+
+def _premium_change_percent(premium_open: Any, premium_ltp: Any) -> float | None:
+    opened = _finite_number(premium_open)
+    latest = _finite_number(premium_ltp)
+    if opened is None or latest is None or opened <= 0 or latest <= 0:
+        return None
+    return (latest - opened) / opened * 100
+
+
+def classify_option_buildup(premium_change_pct: Any, oi_change: Any) -> str:
+    """Classify an option contract from its premium move and daily OI change."""
+    premium_change = _finite_number(premium_change_pct)
+    open_interest_change = _finite_number(oi_change)
+    if premium_change is None or open_interest_change is None:
+        return "Unavailable"
+    if premium_change == 0 or open_interest_change == 0:
+        return "No clear signal"
+    if premium_change > 0:
+        return "Long Buildup" if open_interest_change > 0 else "Short Covering"
+    return "Short Buildup" if open_interest_change > 0 else "Long Unwinding"
 
 
 # Index symbols that need special exchange for quotes
@@ -196,9 +225,8 @@ def _fetch_daily_oi_changes(
                 if success and resp.get("data"):
                     data = resp["data"]
                     if len(data) >= 2:
-                        prev_oi = data[-2].get("oi", 0) or 0
-                        return symbol, float(prev_oi)
-                    return symbol, 0.0
+                        prev_oi = _finite_number(data[-2].get("oi"))
+                        return symbol, prev_oi
 
                 # Rate limited - retry with backoff
                 if status_code == 429 and attempt < MAX_RETRIES:
@@ -211,7 +239,7 @@ def _fetch_daily_oi_changes(
                     time.sleep(delay)
                     continue
 
-                return symbol, 0.0
+                return symbol, None
             except Exception as e:
                 if attempt < MAX_RETRIES and "429" in str(e):
                     delay = RETRY_BASE_DELAY * (2**attempt)
@@ -222,8 +250,8 @@ def _fetch_daily_oi_changes(
                     )
                     time.sleep(delay)
                     continue
-                return symbol, 0.0
-        return symbol, 0.0
+                return symbol, None
+        return symbol, None
 
     # Process in batches to respect rate limits
     for i in range(0, len(symbols_to_fetch), BATCH_SIZE):
@@ -311,10 +339,16 @@ def get_oi_profile_data(
             pe_oi = 0
             ce_symbol = None
             pe_symbol = None
+            ce_open = None
+            pe_open = None
+            ce_ltp = None
+            pe_ltp = None
 
             if ce:
                 ce_oi = ce.get("oi", 0) or 0
                 ce_symbol = ce.get("symbol")
+                ce_open = ce.get("open")
+                ce_ltp = ce.get("ltp")
                 if lot_size is None and ce.get("lotsize"):
                     lot_size = ce["lotsize"]
                 if ce_symbol and ce_oi > 0:
@@ -325,6 +359,8 @@ def get_oi_profile_data(
             if pe:
                 pe_oi = pe.get("oi", 0) or 0
                 pe_symbol = pe.get("symbol")
+                pe_open = pe.get("open")
+                pe_ltp = pe.get("ltp")
                 if lot_size is None and pe.get("lotsize"):
                     lot_size = pe["lotsize"]
                 if pe_symbol and pe_oi > 0:
@@ -339,8 +375,16 @@ def get_oi_profile_data(
                     "pe_oi": pe_oi,
                     "ce_symbol": ce_symbol,
                     "pe_symbol": pe_symbol,
-                    "ce_oi_change": 0,
-                    "pe_oi_change": 0,
+                    "ce_open": ce_open,
+                    "pe_open": pe_open,
+                    "ce_ltp": ce_ltp,
+                    "pe_ltp": pe_ltp,
+                    "ce_oi_change": None,
+                    "pe_oi_change": None,
+                    "ce_premium_change_pct": _premium_change_percent(ce_open, ce_ltp),
+                    "pe_premium_change_pct": _premium_change_percent(pe_open, pe_ltp),
+                    "ce_buildup": "Unavailable",
+                    "pe_buildup": "Unavailable",
                 }
             )
 
@@ -401,13 +445,25 @@ def get_oi_profile_data(
 
             if ce_sym and ce_sym in prev_oi_map:
                 item["ce_oi_change"] = item["ce_oi"] - prev_oi_map[ce_sym]
+                item["ce_buildup"] = classify_option_buildup(
+                    item["ce_premium_change_pct"],
+                    item["ce_oi_change"],
+                )
             if pe_sym and pe_sym in prev_oi_map:
                 item["pe_oi_change"] = item["pe_oi"] - prev_oi_map[pe_sym]
+                item["pe_buildup"] = classify_option_buildup(
+                    item["pe_premium_change_pct"],
+                    item["pe_oi_change"],
+                )
 
         # Remove internal symbol fields from response
         for item in oi_chain:
             item.pop("ce_symbol", None)
             item.pop("pe_symbol", None)
+            item.pop("ce_open", None)
+            item.pop("pe_open", None)
+            item.pop("ce_ltp", None)
+            item.pop("pe_ltp", None)
 
         response = {
             "status": "success",
@@ -422,7 +478,7 @@ def get_oi_profile_data(
             "oi_chain": oi_chain,
         }
         if oi_change_loaded < oi_change_requested:
-            # Reachable only when the gthread time budget cut the fetch short.
+            # Missing history is left out rather than treated as zero.
             response["message"] = _oi_change_note(oi_change_loaded, oi_change_requested)
             response["oi_change_loaded"] = oi_change_loaded
             response["oi_change_requested"] = oi_change_requested

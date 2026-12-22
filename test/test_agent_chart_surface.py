@@ -20,6 +20,7 @@ import pytest
 
 from services.agent import chart_contract as cc
 from services.agent import chart_geometry as geom
+from services.agent import price_action_structure
 
 # ---------------------------------------------------------------------------
 # Bars to work on
@@ -308,6 +309,132 @@ class TestGeometryReadsRealBars:
             closes=bars.closes,
         )
         assert math.isclose(geom.bar_seconds(gapped), DAY)
+
+    def test_confirmed_price_breaks_are_labelled_and_include_their_candle_zone(self):
+        bars = geom.Bars(
+            times=tuple(START + index * DAY for index in range(10)),
+            opens=(9, 10, 14, 12, 10, 12, 12, 16, 14, 15),
+            highs=(10, 11, 12, 15, 11, 12, 13, 16, 17, 18),
+            lows=(8, 9, 10, 9, 8, 10, 11, 12, 13, 17),
+            closes=(9, 10, 11, 12, 10, 11, 13, 15, 16, 17),
+        )
+
+        result = price_action_structure.analyse(bars)
+
+        assert result["bias"] == "bullish"
+        event = result["events"][0]
+        assert event["type"] == "BOS"
+        assert event["direction"] == "bullish"
+        assert event["level"] == 15
+        assert event["bar_index"] == 8
+        assert event["time"].endswith("+05:30")
+        assert event["pivot_time"].endswith("+05:30")
+        assert len(result["order_blocks"]) == 1
+        block = result["order_blocks"][0]
+        assert block["direction"] == "bullish"
+        assert (block["low"], block["high"]) == (12, 16)
+        assert block["formed_at"] == event["time"]
+        assert block["source_candle_at"].endswith("+05:30")
+        assert block["tested"] is False
+        assert block["break_type"] == "BOS"
+        assert "not verified" in result["warning"]
+
+    def test_a_break_against_the_current_structure_is_a_change_of_character(self):
+        bars = geom.Bars(
+            times=tuple(START + index * DAY for index in range(15)),
+            opens=(9, 8, 7, 5, 7, 5, 5, 8, 18, 12, 12, 15, 20, 16, 15),
+            highs=(10, 11, 12, 13, 12, 11, 12, 14, 20, 14, 13, 14, 22, 23, 22),
+            lows=(8, 7, 5, 4, 7, 6, 5, 2, 8, 7, 8, 9, 10, 12, 11),
+            closes=(9, 8, 7, 5, 7, 6, 5, 3, 18, 10, 11, 14, 21, 15, 14),
+        )
+
+        result = price_action_structure.analyse(bars)
+
+        assert [(event["type"], event["direction"]) for event in result["events"][:2]] == [
+            ("BOS", "bearish"),
+            ("CHoCH", "bullish"),
+        ]
+        assert result["bias"] == "bullish"
+
+    def test_a_break_during_the_pivot_confirmation_window_is_not_reported(self):
+        bars = geom.Bars(
+            times=tuple(START + index * DAY for index in range(10)),
+            opens=(9, 10, 14, 12, 10, 12, 12, 13, 14, 15),
+            highs=(10, 11, 12, 15, 11, 17, 13, 16, 17, 18),
+            lows=(8, 9, 10, 9, 8, 10, 11, 12, 13, 14),
+            closes=(9, 10, 11, 12, 10, 16, 13, 15, 16, 17),
+        )
+
+        result = price_action_structure.analyse(bars)
+
+        assert result["events"] == []
+        assert result["bias"] == "neutral"
+
+    def test_a_short_window_is_reported_as_unavailable(self):
+        bars = bars_from([10.0, 11.0, 12.0, 13.0, 12.0])
+
+        result = price_action_structure.analyse(bars)
+
+        assert result["status"] == "unavailable"
+        assert "seven candles" in result["reason"]
+
+    def test_a_fair_value_gap_reports_when_later_candles_revisit_it(self):
+        bars = geom.Bars(
+            times=tuple(START + index * DAY for index in range(8)),
+            opens=(9, 9, 10, 13, 14, 12, 10, 10),
+            highs=(10, 10, 11, 14, 15, 13, 11, 11),
+            lows=(8, 8, 9, 13, 14, 12, 11, 10.5),
+            closes=(9, 9, 10, 13, 14, 12, 11, 10.5),
+        )
+
+        result = price_action_structure.analyse(bars)
+
+        gap = next(
+            item for item in result["fair_value_gaps"] if (item["low"], item["high"]) == (10, 13)
+        )
+        assert gap["direction"] == "bullish"
+        assert gap["status"] == "touched"
+        assert gap["formed_at"].endswith("+05:30")
+
+    def test_previous_session_high_rejection_uses_observed_candles(self):
+        bars = geom.Bars(
+            times=tuple(START + (index // 2) * DAY + (index % 2) * 3600 for index in range(8)),
+            opens=(10, 11, 12, 13, 11, 12, 14, 15),
+            highs=(12, 13, 14, 14, 15, 14, 16, 15),
+            lows=(9, 10, 11, 10, 9, 10, 10, 11),
+            closes=(11, 12, 13, 11, 12, 13, 15.5, 14.5),
+        )
+
+        result = price_action_structure.analyse(bars)
+
+        previous_session = result["previous_session"]
+        assert previous_session["status"] == "ok"
+        assert (previous_session["high"], previous_session["low"], previous_session["close"]) == (
+            15,
+            9,
+            13,
+        )
+        assert len(previous_session["sweeps"]) == 1
+        sweep = previous_session["sweeps"][0]
+        assert (sweep["type"], sweep["level"]) == ("prior_high_rejection", 15)
+        assert sweep["time"].endswith("+05:30")
+
+    def test_previous_session_levels_are_unavailable_without_a_prior_session(self):
+        bars = geom.Bars(
+            times=tuple(START + index * 3600 for index in range(8)),
+            opens=(10, 11, 12, 13, 11, 12, 14, 15),
+            highs=(12, 13, 14, 14, 15, 14, 16, 15),
+            lows=(9, 10, 11, 10, 9, 10, 10, 11),
+            closes=(11, 12, 13, 11, 12, 13, 15.5, 14.5),
+        )
+
+        result = price_action_structure.analyse(bars)
+
+        assert result["previous_session"] == {
+            "status": "unavailable",
+            "reason": "At least two dated trading sessions are required.",
+            "sweeps": [],
+        }
 
 
 class TestARailIsALinePriceRespected:
@@ -612,7 +739,9 @@ class TestTheDrawingToolsDraw:
     def test_the_reading_tools_draw_nothing(self, toolkit):
         kit, sink = toolkit
         kit.read_chart()
-        kit.analyse_chart()
+        analysis = kit.analyse_chart()
+        assert "price_action_detail" in analysis
+        assert "heuristic_price_action_v1" in analysis
         assert commands_of(sink) == []
 
 

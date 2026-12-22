@@ -55,8 +55,20 @@ def _chain(**kwargs):
         rows.append(
             {
                 "strike": strike,
-                "ce": {"symbol": f"NIFTY28OCT25{strike}CE", "oi": 1000, "lotsize": 75},
-                "pe": {"symbol": f"NIFTY28OCT25{strike}PE", "oi": 2000, "lotsize": 75},
+                "ce": {
+                    "symbol": f"NIFTY28OCT25{strike}CE",
+                    "oi": 1000,
+                    "lotsize": 75,
+                    "open": 100,
+                    "ltp": 110,
+                },
+                "pe": {
+                    "symbol": f"NIFTY28OCT25{strike}PE",
+                    "oi": 2000,
+                    "lotsize": 75,
+                    "open": 50,
+                    "ltp": 45,
+                },
             }
         )
     return (
@@ -119,8 +131,11 @@ def test_under_gthread_a_refusal_storm_is_cut_at_the_budget(stubs):
     ok, body, status = result
     assert (ok, status) == (True, 200)
     assert body["oi_change_requested"] == 82
-    assert body["oi_change_loaded"] < 82
-    assert "Refresh in a minute" in body["message"]
+    assert body["oi_change_loaded"] == 0
+    assert "Refresh later" in body["message"]
+    assert all(row["ce_oi_change"] is None for row in body["oi_chain"])
+    assert all(row["pe_oi_change"] is None for row in body["oi_chain"])
+    assert all(row["ce_buildup"] == "Unavailable" for row in body["oi_chain"])
 
 
 def test_under_gthread_the_note_counts_what_was_loaded(stubs):
@@ -134,13 +149,21 @@ def test_under_gthread_the_note_counts_what_was_loaded(stubs):
     assert 0 < loaded < 82
     assert body["message"] == ois._oi_change_note(loaded, 82)
     changed = [
-        row for row in body["oi_chain"] if row["ce_oi_change"] != 0 or row["pe_oi_change"] != 0
+        row
+        for row in body["oi_chain"]
+        if row["ce_oi_change"] is not None or row["pe_oi_change"] is not None
     ]
-    # A contract not reached shows no change, not its whole OI as a change.
-    assert sum((row["ce_oi_change"] != 0) + (row["pe_oi_change"] != 0) for row in changed) == loaded
+    assert (
+        sum(
+            (row["ce_oi_change"] is not None) + (row["pe_oi_change"] is not None) for row in changed
+        )
+        == loaded
+    )
     for row in changed:
-        assert row["ce_oi_change"] in (0, 1000 - 600)
-        assert row["pe_oi_change"] in (0, 2000 - 600)
+        if row["ce_oi_change"] is not None:
+            assert row["ce_oi_change"] == 1000 - 600
+        if row["pe_oi_change"] is not None:
+            assert row["pe_oi_change"] == 2000 - 600
 
 
 def test_under_gthread_a_normal_fetch_is_complete_and_unchanged(stubs):
@@ -155,6 +178,22 @@ def test_under_gthread_a_normal_fetch_is_complete_and_unchanged(stubs):
     assert all(
         row["ce_oi_change"] == 400 and row["pe_oi_change"] == 1400 for row in body["oi_chain"]
     )
+    assert all(row["ce_buildup"] == "Long Buildup" for row in body["oi_chain"])
+    assert all(row["pe_buildup"] == "Short Buildup" for row in body["oi_chain"])
+
+
+def test_missing_previous_oi_is_not_treated_as_zero(stubs):
+    stubs.setattr(runtime, "gthread_active", lambda: False)
+    _no_pauses(stubs)
+    stubs.setattr(
+        ois,
+        "get_history",
+        lambda **_: (True, {"data": [{"close": 100}, {"oi": 110}]}, 200),
+    )
+
+    result = ois._fetch_daily_oi_changes([{"symbol": "A", "oi": 5}], "NFO", "key")
+
+    assert result == {}
 
 
 def test_without_gthread_there_is_no_budget(stubs):
@@ -171,8 +210,8 @@ def test_without_gthread_there_is_no_budget(stubs):
     assert getattr(ois, "_oi_change_deadline", lambda: None)() is None
 
 
-def test_without_gthread_refusals_are_retried_as_before(stubs):
-    """Unchanged: two retries with backoff, then a previous OI of zero."""
+def test_without_gthread_refusals_are_retried_without_inventing_previous_oi(stubs):
+    """Two retries with backoff, then no baseline for a refused history request."""
     stubs.setattr(runtime, "gthread_active", lambda: False)
     slept = []
     fake_time = types.SimpleNamespace(monotonic=time.monotonic, sleep=slept.append)
@@ -189,7 +228,7 @@ def test_without_gthread_refusals_are_retried_as_before(stubs):
         [{"symbol": "A", "oi": 5}, {"symbol": "B", "oi": 5}], "NFO", "key"
     )
 
-    assert result == {"A": 0.0, "B": 0.0}
+    assert result == {}
     assert calls == ["A", "A", "A", "B", "B", "B"]
     assert slept == [1.0, 2.0, 1.0, 2.0]
 
@@ -248,7 +287,7 @@ def test_under_eventlet_there_is_no_budget(tmp_path):
             result = ois._fetch_daily_oi_changes([{"symbol": "A", "oi": 5}], "NFO", "key")
         finally:
             ois.time.sleep = real_sleep
-        assert result == {"A": 0.0}, result
+        assert result == {}, result
         assert slept == [1.0, 2.0], slept
         print("OK")
     """

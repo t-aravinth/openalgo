@@ -15,9 +15,21 @@ export interface OIProfileChainItem {
   strike: number
   ce_oi: number
   pe_oi: number
-  ce_oi_change: number
-  pe_oi_change: number
+  ce_oi_change: number | null
+  pe_oi_change: number | null
+  ce_premium_change_pct: number | null
+  pe_premium_change_pct: number | null
+  ce_buildup: OptionBuildup
+  pe_buildup: OptionBuildup
 }
+
+export type OptionBuildup =
+  | 'Long Buildup'
+  | 'Short Buildup'
+  | 'Short Covering'
+  | 'Long Unwinding'
+  | 'No clear signal'
+  | 'Unavailable'
 
 export interface OIProfileDataResponse {
   status: 'success' | 'error'
