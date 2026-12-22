@@ -510,6 +510,19 @@ TOOLKITS: list[ToolkitSpec] = [
         ),
     ),
     ToolkitSpec(
+        key="forecast",
+        engines=True,
+        module="services.agent.tools.forecast",
+        attr="ForecastToolkit",
+        surfaces=ALL_SURFACES,
+        order=27,
+        description=(
+            "Deep-learning price forecasting (LSTM/BiLSTM/GRU/CNN-LSTM) using broker-sourced "
+            "historical data. Supports NSE and BSE. Provides automatic model selection, "
+            "model comparison, and regime-aware recommendations. Read-only research tool."
+        ),
+    ),
+    ToolkitSpec(
         key="account",
         engines=True,
         module="services.agent.tools.account",

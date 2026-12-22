@@ -1,111 +1,236 @@
 """
-Forecast research tool for OpenAlgo Agent / TradingAgents.
+Deep-learning forecast research toolkit for OpenAlgo Agent.
 
-This tool exposes the deep-learning forecasting capability as a
-read-only research tool. It MUST be called only through the research
-path and never from order execution flows.
+Exposes LSTM / BiLSTM / GRU / CNN-LSTM forecasting as a read-only
+research capability. All historical data comes exclusively from the
+connected broker via OpenAlgo history_service — never from nselib.
 
-All historical data is fetched exclusively from the connected broker
-via OpenAlgo's history_service. No nselib or external data sources
-are used.
+This toolkit is intentionally read-only and never participates in
+order flows. It is offered on chat surfaces so the model can answer
+research questions about any instrument (NSE or BSE).
 """
-from typing import Any, Dict, Optional
+from __future__ import annotations
+
+from typing import Any
+
 import pandas as pd
+from agno.exceptions import RetryAgentRun
 
-from services.history_service import get_history_with_auth
-from services.forecast.runner import run_forecast, run_all_models
+from services.agent.prompts import wrap_tool_result
+from services.agent.tools.base import OpenAlgoToolkit
+from services.history_service import get_history
+from services.forecast.runner import (
+    run_forecast,
+    run_all_models,
+    get_best_model,
+)
+from utils.logging import get_logger
+
+logger = get_logger(__name__)
 
 
-def forecast_stock(
-    symbol: str,
-    exchange: str,
-    broker: str,
-    auth_token: str,
-    feed_token: Optional[str] = None,
-    horizon: int = 5,
-    model: str = "LSTM",
-    interval: str = "1d",
-    lookback_days: int = 500
-) -> Dict[str, Any]:
+class ForecastToolkit(OpenAlgoToolkit):
     """
-    Generate a deep-learning price forecast for a symbol using
-    broker-sourced historical data.
+    Deep-learning price forecasting toolkit.
 
-    This is a read-only research tool. It does not place orders.
+    Provides three tool slots:
+    - forecast_symbol: single model or auto-selected best model
+    - forecast_compare: run all four models and compare RMSE
+    - forecast_best: automatically pick the lowest-RMSE model
 
-    Parameters
-    ----------
-    symbol : str
-        Trading symbol (e.g., RELIANCE)
-    exchange : str
-        Exchange: 'NSE' or 'BSE'
-    broker : str
-        Broker name (e.g., 'zerodha', 'upstox')
-    auth_token : str
-        Auth token for the broker
-    feed_token : str, optional
-        Feed token if required by broker
-    horizon : int
-        Forecast horizon in days (default 5)
-    model : str
-        One of: 'LSTM', 'BiLSTM', 'GRU', 'CNN-LSTM', 'RunAll'
-    interval : str
-        Data interval (default '1d')
-    lookback_days : int
-        Number of historical days to fetch
-
-    Returns
-    -------
-    dict
-        Structured forecast result or error status.
+    Every call fetches fresh broker history (via get_history) so the
+    forecast always reflects the authenticated user's connected broker.
     """
-    # 1. Fetch historical data from the connected broker only
-    #    (this is the critical architectural constraint)
-    success, data, status_code = get_history_with_auth(
-        auth_token=auth_token,
-        feed_token=feed_token,
-        broker=broker,
-        symbol=symbol,
-        exchange=exchange,
-        interval=interval,
-        start_date=(pd.Timestamp.now() - pd.Timedelta(days=lookback_days)).strftime('%Y-%m-%d'),
-        end_date=pd.Timestamp.now().strftime('%Y-%m-%d')
-    )
 
-    if not success or 'data' not in data:
-        return {
-            'status': 'unavailable',
-            'message': f'Unable to fetch broker history: {data.get("message", "unknown error")}',
-            'exchange': exchange
-        }
+    def __init__(self, context):
+        super().__init__(
+            context,
+            name="forecast",
+            tools=[
+                self.forecast_symbol,
+                self.forecast_compare,
+                self.forecast_best,
+            ],
+            # No confirmation required — this is purely read-only research
+        )
 
-    # Convert broker response to DataFrame
-    df = pd.DataFrame(data['data'])
-    if df.empty or 'close' not in df.columns:
-        return {
-            'status': 'unavailable',
-            'message': 'Insufficient historical data from broker',
-            'exchange': exchange
-        }
+    # ------------------------------------------------------------------
+    # Internal helper: fetch broker history and return a clean DataFrame
+    # ------------------------------------------------------------------
+    def _fetch_history(
+        self,
+        symbol: str,
+        exchange: str,
+        interval: str = "D",
+        lookback_days: int = 500,
+    ) -> pd.DataFrame:
+        """
+        Fetch historical candles for the given symbol from the broker
+        the current user is authenticated with.
+        """
+        # Normalise interval to OpenAlgo form (D, 1m, 5m, ...)
+        interval = interval.upper().replace("1D", "D").replace("DAY", "D")
 
-    # 2. Run the forecasting model(s)
-    if model.upper() == 'RUNALL':
-        results = run_all_models(df)
-        return {
-            'status': 'ok',
-            'symbol': symbol,
-            'exchange': exchange,
-            'model': 'RunAll',
-            'results': results,
-            'horizon': horizon,
-            'data_source': f'broker:{broker}'
-        }
-    else:
-        result = run_forecast(df, model_name=model)
-        result.update({
-            'symbol': symbol,
-            'exchange': exchange,
-            'horizon': horizon,
-            'data_source': f'broker:{broker}'
-        })
-        return result
+        # Use the same lookback logic as indicators/market tools
+        start = (pd.Timestamp.now() - pd.Timedelta(days=lookback_days)).strftime("%Y-%m-%d")
+        end = pd.Timestamp.now().strftime("%Y-%m-%d")
+
+        try:
+            candles = get_history(
+                symbol=symbol,
+                exchange=exchange,
+                interval=interval,
+                start_date=start,
+                end_date=end,
+            )
+        except Exception as exc:
+            logger.warning("Forecast history fetch failed for %s:%s: %s", symbol, exchange, exc)
+            raise RetryAgentRun(f"Unable to fetch broker history for {symbol} ({exchange})") from exc
+
+        if not candles or "data" not in candles or not candles["data"]:
+            raise RetryAgentRun(f"No historical data returned by broker for {symbol} ({exchange})")
+
+        df = pd.DataFrame(candles["data"])
+        if df.empty or "close" not in df.columns:
+            raise RetryAgentRun(f"Insufficient OHLC data for {symbol} ({exchange})")
+
+        # Ensure numeric types (broker responses are often strings)
+        for col in ("open", "high", "low", "close", "volume"):
+            if col in df.columns:
+                df[col] = pd.to_numeric(
+                    df[col].astype(str).str.replace(",", "", regex=False),
+                    errors="coerce",
+                )
+        df = df.dropna(subset=["close", "high", "low"])
+        return df
+
+    # ------------------------------------------------------------------
+    # Public tools exposed to the model
+    # ------------------------------------------------------------------
+    def forecast_symbol(
+        self,
+        symbol: str,
+        exchange: str,
+        model: str = "auto",
+        interval: str = "D",
+        lookback_days: int = 500,
+    ) -> str:
+        """
+        Generate a deep-learning price forecast for one instrument.
+
+        Uses broker-sourced historical data only. Supports NSE and BSE.
+        When model="auto" (default) the system automatically selects the
+        best architecture based on recent market regime.
+
+        Args:
+            symbol: Trading symbol, e.g. RELIANCE or TCS.
+            exchange: Exchange code. One of NSE, BSE.
+            model: One of LSTM, BiLSTM, GRU, CNN-LSTM, or "auto" (default).
+            interval: Candle interval (D, 1m, 5m, 15m, 30m, 1h). Default D.
+            lookback_days: How many calendar days of history to fetch. Default 500.
+
+        Returns:
+            JSON with model name, RMSE, detected regime, and whether a cached
+            model was used. Never returns order recommendations.
+        """
+        try:
+            df = self._fetch_history(symbol, exchange, interval, lookback_days)
+
+            if model.lower() == "auto":
+                result = get_best_model(df, symbol=symbol, exchange=exchange)
+            else:
+                result = run_forecast(
+                    df,
+                    symbol=symbol,
+                    exchange=exchange,
+                    model_name=model.upper(),
+                )
+
+            result.update({
+                "symbol": symbol,
+                "exchange": exchange,
+                "interval": interval,
+                "data_source": "broker",
+            })
+            return self.to_json(result)
+
+        except RetryAgentRun:
+            raise
+        except Exception as exc:
+            logger.exception("forecast_symbol failed")
+            return wrap_tool_result({"error": str(exc)})
+
+    def forecast_compare(
+        self,
+        symbol: str,
+        exchange: str,
+        interval: str = "D",
+        lookback_days: int = 500,
+    ) -> str:
+        """
+        Run all four deep-learning models (LSTM, BiLSTM, GRU, CNN-LSTM)
+        on the same broker data and return a comparison table.
+
+        Useful when the operator wants to see which architecture performs
+        best for a particular instrument and timeframe.
+
+        Args:
+            symbol: Trading symbol.
+            exchange: NSE or BSE.
+            interval: Candle interval.
+            lookback_days: History window in days.
+
+        Returns:
+            JSON array with one entry per model containing RMSE and status.
+        """
+        try:
+            df = self._fetch_history(symbol, exchange, interval, lookback_days)
+            results = run_all_models(df, symbol=symbol, exchange=exchange)
+            for r in results:
+                r.update({"symbol": symbol, "exchange": exchange})
+            return self.to_json({"symbol": symbol, "exchange": exchange, "results": results})
+
+        except RetryAgentRun:
+            raise
+        except Exception as exc:
+            logger.exception("forecast_compare failed")
+            return wrap_tool_result({"error": str(exc)})
+
+    def forecast_best(
+        self,
+        symbol: str,
+        exchange: str,
+        interval: str = "D",
+        lookback_days: int = 500,
+    ) -> str:
+        """
+        Automatically select and return the single best deep-learning
+        forecast model for the given instrument (lowest walk-forward RMSE).
+
+        This is the recommended entry point for most research questions.
+
+        Args:
+            symbol: Trading symbol.
+            exchange: NSE or BSE.
+            interval: Candle interval.
+            lookback_days: History window.
+
+        Returns:
+            JSON describing the winning model, its RMSE, and regime.
+        """
+        try:
+            df = self._fetch_history(symbol, exchange, interval, lookback_days)
+            best = get_best_model(df, symbol=symbol, exchange=exchange)
+            best.update({
+                "symbol": symbol,
+                "exchange": exchange,
+                "interval": interval,
+                "data_source": "broker",
+            })
+            return self.to_json(best)
+
+        except RetryAgentRun:
+            raise
+        except Exception as exc:
+            logger.exception("forecast_best failed")
+            return wrap_tool_result({"error": str(exc)})
